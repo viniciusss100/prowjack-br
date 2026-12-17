@@ -1,0 +1,28 @@
+node_modules/
+release/
+.env
+.config-secret
+.cloudflared/
+*.log
+.DS_Store
+Thumbs.db
+
+# Dados locais / cache
+data/
+logs/
+puppeteer-profile/
+screenshots/
+
+# Certificados SSL locais
+localhost.*
+
+# Release (produção local, baixada do GitHub)
+release/
+
+# Config de deploy (dados sensíveis)
+ecosystem.config.js
+# Build e ambiente Docker local
+dist/
+postgres-data/
+compose.yml
+.github/workflows/
