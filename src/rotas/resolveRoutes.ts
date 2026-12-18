@@ -102,15 +102,10 @@ function createStreamFromStaticResponse(
         titleSuffix = ` S${season.toString().padStart(2, '0')}E${episode.toString().padStart(2, '0')}`;
     }
     return {
-        title: `${informativeStream.title}${titleSuffix}`,
         name: `${informativeStream.name}${titleSuffix}`,
         description: informativeStream.description,
         url: informativeStream.url,
         behaviorHints: { notWebReady: false, bingeGroup: `br-info-${staticResponse}` },
-        status: 'pending',
-        infoHash: undefined,
-        magnet: undefined,
-        sources: []
     };
 }
 
@@ -463,29 +458,38 @@ export const setupResolveRoutes = (app: any) => {
         res.setHeader('Pragma', 'no-cache');
         res.setHeader('Expires', '0');
 
-        if (req.method === 'HEAD') {
-            res.setHeader('Access-Control-Allow-Origin', '*');
-            res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-            res.setHeader('Accept-Ranges', 'bytes');
-            res.setHeader('Content-Type', 'video/mp4');
-            return res.status(200).end();
-        }
-
         const keyFingerprint = apiKey ? hashApiKeyForCache(apiKey) : 'invalid';
         const cacheKey = `resolve:torrentio:${keyFingerprint}:${infoHash}:${fileIndex}:${season || 'all'}:${episode || 'all'}:${type}`;
         const cachedDirectLink = cacheService.get<string>(cacheKey);
         if (cachedDirectLink) {
-            triggerRemuxDbContribution({
-                streamUrl: cachedDirectLink,
-                infoHash,
-                imdbId,
-                type,
-                season,
-                episode,
-                filename,
-            });
+            if (req.method !== 'HEAD') {
+                triggerRemuxDbContribution({
+                    streamUrl: cachedDirectLink,
+                    infoHash,
+                    imdbId,
+                    type,
+                    season,
+                    episode,
+                    filename,
+                });
+            }
             res.setHeader('Access-Control-Allow-Origin', '*');
+            res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
             return res.redirect(302, cachedDirectLink);
+        }
+
+        if (req.method === 'HEAD') {
+            const lowerName = filename.toLowerCase();
+            const contentType = lowerName.endsWith('.mkv')
+                ? 'video/x-matroska'
+                : lowerName.endsWith('.webm')
+                    ? 'video/webm'
+                    : 'video/mp4';
+            res.setHeader('Access-Control-Allow-Origin', '*');
+            res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+            res.setHeader('Accept-Ranges', 'bytes');
+            res.setHeader('Content-Type', contentType);
+            return res.status(200).end();
         }
 
         const dedupKey = `${keyFingerprint}:${infoHash}:${season || 'all'}:${episode || 'all'}`;

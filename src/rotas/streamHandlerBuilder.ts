@@ -102,7 +102,7 @@ export const createStremioBuilder = (manifest: any) => {
             sdkLogger.info(' SDK STREAM HANDLER retornou', {
                 totalStreams: result.streams?.length || 0,
                 streamPreviews: result.streams?.slice(0, 3).map((s: any) => ({
-                    title: s.title?.substring(0, 50),
+                    description: (s.description || s.title)?.substring(0, 50),
                     hasUrl: !!s.url,
                 })),
             });

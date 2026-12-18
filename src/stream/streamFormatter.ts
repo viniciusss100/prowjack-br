@@ -123,12 +123,13 @@ export class StreamFormatter {
     }
     if (finalPeers && finalPeers > 0) updatedHints.peers = finalPeers;
 
-    return {
+    const updatedStream: Stream = {
       ...stream,
       description: updatedText,
-      title: updatedText,
       behaviorHints: updatedHints,
     };
+    delete updatedStream.title;
+    return updatedStream;
   }
 
   //  HELPERS DE EXTRAÇÃO
@@ -529,7 +530,7 @@ export class StreamFormatter {
     extras?: any
   ): any {
     const hints: any = {
-      notWebReady: false,
+      notWebReady: true,
       bingeGroup: `prowjack-${tipo || 'movie'}-${qualidade}`,
       filename: this.sanitizarNomeArquivo(releaseFilename, true),
       streamQuality: qualidade,
@@ -714,12 +715,14 @@ export class StreamFormatter {
     const stream: Stream = {
       name: `ProwJack\n${qualidadeReal}`,
       description: tituloFinal,
-      title: tituloFinal,
-      fileIdx,
     };
 
-    if (resolveUrl) stream.url = resolveUrl;
-    else stream.infoHash = magnetHash || undefined;
+    if (resolveUrl) {
+      stream.url = resolveUrl;
+    } else {
+      stream.infoHash = magnetHash || undefined;
+      stream.fileIdx = fileIdx;
+    }
 
     stream.behaviorHints = this.montarBehaviorHints(
       tipo,
@@ -777,9 +780,6 @@ export class StreamFormatter {
     const stream: Stream = {
       name: `ProwJack\n${qualidadeReal}`,
       description: tituloFinal,
-      title: tituloFinal,
-      infoHash: (await analisarMagnet(linkDireto))?.infoHash || undefined,
-      fileIdx,
       url: linkDireto,
     };
 

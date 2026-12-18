@@ -556,17 +556,11 @@ export class StreamHandler {
   }
 
   private convertToStreamFormat(informativeStream: any): Stream {
-    const infoHash = `info-${Date.now()}-${Math.random().toString(36).substring(7)}`;
     return {
-      title: informativeStream.title || 'ProwJack - Informacao',
       name: informativeStream.name || 'ProwJack - Mensagem Informativa',
-      description: informativeStream.description || 'Mensagem informativa do addon ProwJack',
+      description: informativeStream.description || informativeStream.title || 'Mensagem informativa do addon ProwJack',
       url: informativeStream.url || 'data:text/plain,ProwJack%20-%20Mensagem%20informativa',
-      behaviorHints: { notWebReady: true, bingeGroup: 'pj-info' },
-      status: 'available',
-      infoHash: infoHash,
-      magnet: `prowjack://info/${infoHash}`,
-      sources: [`prowjack://info/${infoHash}`]
+      behaviorHints: { notWebReady: false, bingeGroup: 'pj-info' },
     };
   }
 
@@ -675,7 +669,7 @@ export class StreamHandler {
 
         if (!isLegendado && !isBadRelease(t.title)) {
           const stream = await this.convertTorrentToStream(t, request, tmdbYear);
-          if (stream && !isBadRelease(stream.behaviorHints?.filename, stream.title)) {
+          if (stream && !isBadRelease(stream.behaviorHints?.filename, stream.description || stream.title)) {
             dubbedStreams.push(stream);
           }
           continue;
@@ -683,7 +677,7 @@ export class StreamHandler {
 
         if (isAnime && isLegendado && !isBadReleaseForAnime(t.title)) {
           const stream = await this.convertTorrentToStream({ ...t, idioma: 'Legendado' }, request, tmdbYear);
-          if (stream && !isBadReleaseForAnime(stream.behaviorHints?.filename, stream.title)) {
+          if (stream && !isBadReleaseForAnime(stream.behaviorHints?.filename, stream.description || stream.title)) {
             animeSubStreams.push(stream);
           }
         }

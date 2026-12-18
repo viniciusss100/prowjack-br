@@ -260,9 +260,10 @@ app.get('/realdebrid=:apiKey/configure', configureDebugMiddleware(), rotaConfigu
 
 // Transforma um stream em uma linha de texto resumida para o log
 function resumirStream(s: any) {
-    const provider = (s.title || '').match(/⚙️\s*([^\n]+)/)?.[1] || '?';
+    const text = s.description || s.title || '';
+    const provider = text.match(/⚙️\s*([^\n]+)/)?.[1] || '?';
     const quality = s.behaviorHints?.streamQuality || '?';
-    const name = (s.title || '').split('\n')[0].substring(0, 50);
+    const name = text.split('\n')[0].substring(0, 50);
     return `${provider} ${quality} | ${name}`;
 }
 
@@ -412,16 +413,17 @@ async function rotaStreamTorbox(req: any, res: any) {
             const stream: any = result.streams[i];
             let quality = 'unknown';
 
+            const streamText = stream.description || stream.title || '';
             if (stream.behaviorHints?.streamQuality) {
                 quality = stream.behaviorHints.streamQuality;
-            } else if (stream.title) {
-                if (stream.title.includes('1080p') || stream.title.includes('1080')) {
+            } else if (streamText) {
+                if (streamText.includes('1080p') || streamText.includes('1080')) {
                     quality = '1080p';
-                } else if (stream.title.includes('720p') || stream.title.includes('720')) {
+                } else if (streamText.includes('720p') || streamText.includes('720')) {
                     quality = '720p';
-                } else if (stream.title.includes('2160p') || stream.title.includes('4K')) {
+                } else if (streamText.includes('2160p') || streamText.includes('4K')) {
                     quality = '2160p';
-                } else if (stream.title.includes('HD')) {
+                } else if (streamText.includes('HD')) {
                     quality = 'HD';
                 }
             }

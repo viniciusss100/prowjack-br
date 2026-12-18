@@ -1,5 +1,5 @@
 export interface Stream {
-  title: string;
+  title?: string;
   name?: string;
   description?: string;
   sources?: string[];

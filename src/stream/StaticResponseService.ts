@@ -146,9 +146,8 @@ export class StaticResponseService {
     const info = this.getResponseInfo(response);
     const absoluteUrl = info.url.startsWith('http') ? info.url : this.baseUrl + info.url;
     return {
-      title: info.title,
       name: `ProwJack - ${info.name}`,
-      description: `${info.description}${requestId ? `\nID: ${requestId}` : ''}`,
+      description: `${info.title}\n${info.description}${requestId ? `\nID: ${requestId}` : ''}`,
       url: absoluteUrl,
       behaviorHints: {
         notWebReady: false
@@ -170,9 +169,8 @@ export class StaticResponseService {
     if (requestId) description += `\nID: ${requestId}`;
 
     return {
-      title: info.title,
       name: `ProwJack - ${info.name}`,
-      description: description,
+      description: `${info.title}\n${description}`,
       url: absoluteUrl,
       behaviorHints: {
         notWebReady: false
