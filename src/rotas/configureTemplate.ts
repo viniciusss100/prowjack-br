@@ -216,36 +216,6 @@ export const configureTemplate = (manifest: any, apiKey: string = '') => {
             margin-bottom: 8px;
         }
 
-        /* ── Instâncias ── */
-        .instance-links {
-            display: grid;
-            grid-template-columns: repeat(2, 1fr);
-            gap: 8px;
-            margin-bottom: 12px;
-        }
-        .instance-btn {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            gap: 8px;
-            padding: 10px 12px;
-            background: var(--surface2);
-            border: 1px solid var(--border);
-            border-radius: var(--radius-sm);
-            color: var(--text);
-            font-size: 12.5px;
-            font-weight: 600;
-            text-decoration: none;
-            transition: all 0.2s ease;
-        }
-        .instance-btn:hover {
-            background: var(--surface2-hover);
-            transform: translateY(-1px);
-        }
-        .instance-icon { font-size: 14px; line-height: 1; }
-        .instance-btn--vercel:hover { border-color: rgba(255, 255, 255, 0.3); box-shadow: 0 4px 14px rgba(255,255,255,0.06); }
-        .instance-btn--render:hover { border-color: rgba(34, 197, 94, 0.4); box-shadow: 0 4px 14px rgba(34,197,94,0.12); }
-
         /* ── TorBox Promo Card ── */
         .torbox-wrap { margin-bottom: 10px; }
         .torbox-btn {
@@ -639,21 +609,6 @@ export const configureTemplate = (manifest: any, apiKey: string = '') => {
             </div>
 
             <hr class="divider">
-
-            <!-- Instâncias -->
-            <div class="section-label">Instâncias</div>
-            <div class="instance-links">
-                <a class="instance-btn instance-btn--vercel"
-                   href="https://pjbr2.vercel.app/configure" target="_blank" rel="noopener">
-                    <span class="instance-icon">▲</span>
-                    <span>Vercel</span>
-                </a>
-                <a class="instance-btn instance-btn--render"
-                   href="https://pjbr.onrender.com" target="_blank" rel="noopener">
-                    <span class="instance-icon">☁️</span>
-                    <span>Render</span>
-                </a>
-            </div>
 
             <!-- TorBox referral + Cupom SIGMA30 -->
             <div class="torbox-wrap">
