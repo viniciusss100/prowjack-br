@@ -28,7 +28,10 @@ interface DatabaseStreamResult {
   streams: Stream[];
   source: 'database' | 'catalog' | 'scraping';
   processingTime: number;
-  StreamsAtuaisBanco: number
+  StreamsAtuaisBanco: number;
+  newestLastSeenMs?: number;
+  distinctProviders?: number;
+  existingHashes?: Set<string>;
 }
 
 interface SeedsCheckEntry {
@@ -148,9 +151,8 @@ export class StreamHandler {
         request = { ...request, isAnime: true };
       }
 
-      // Agora o código lê quantos torrents tem no imdb direto da variavel StreamsAtuaisBanco, antes do filtro trabalhar.
       const dbResult = await this.getStreamsFromDatabase(request, tmdbYear, tmdbIsAnime);
-      if (dbResult.success && dbResult.StreamsAtuaisBanco > 0) {
+      if (dbResult.success && dbResult.streams.length > 0) {
         this.stats.servedFromDatabase++;
 
         const originalCount = dbResult.streams.length;
@@ -163,6 +165,21 @@ export class StreamHandler {
         const sorted = this.streamFormatter.sortStreamsByQuality(withCacheStatus);
 
         this.registerTitlesForStreams(sorted, tmdbTitles, tmdbYear);
+
+        // Dispara refresh em background (sem atrasar a resposta) quando os dados do banco
+        // estiverem antigos ou escassos, para buscar novos releases nas demais fontes.
+        const ageMs = dbResult.newestLastSeenMs ? Math.max(0, Date.now() - dbResult.newestLastSeenMs) : Infinity;
+        const staleLimitMs = (request.type === 'series' || tmdbIsAnime) ? 6 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
+        const sparseAgeMs = 10 * 60 * 1000;
+        const isStale = ageMs > staleLimitMs;
+        const isSparse = (sorted.length < 4 || (!tmdbIsAnime && (dbResult.distinctProviders ?? 0) < 2)) && ageMs > sparseAgeMs;
+        if (isStale || isSparse) {
+          const reason = isStale
+            ? `stale_${Math.round(ageMs / 3600000)}h`
+            : `sparse_${sorted.length}streams_${dbResult.distinctProviders ?? 0}prov`;
+          void this.catalogProvider.refreshInBackground(request, dbResult.existingHashes, reason);
+        }
+
         return { streams: sorted };
       }
 
@@ -683,13 +700,27 @@ export class StreamHandler {
         }
       }
 
+      const existingHashes = new Set<string>();
+      const providersSet = new Set<string>();
+      let newestLastSeenMs = 0;
+
+      for (const t of torrents as any[]) {
+        if (t.infoHash) existingHashes.add(String(t.infoHash).toLowerCase());
+        if (t.provider) providersSet.add(String(t.provider).split('·')[0].trim().toLowerCase());
+        const ts = t.lastSeen ? new Date(t.lastSeen).getTime() : 0;
+        if (Number.isFinite(ts) && ts > newestLastSeenMs) newestLastSeenMs = ts;
+      }
+
       const streams = dubbedStreams.length > 0 ? dubbedStreams : (isAnime ? animeSubStreams : []);
 
       return {
         success: true, streams,
         source: 'database',
         processingTime: Date.now() - startTime,
-        StreamsAtuaisBanco: totalNoBanco
+        StreamsAtuaisBanco: totalNoBanco,
+        newestLastSeenMs: newestLastSeenMs || undefined,
+        distinctProviders: providersSet.size,
+        existingHashes,
       };
 
     } catch (error) {

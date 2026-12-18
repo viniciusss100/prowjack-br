@@ -330,11 +330,11 @@ export class TorrentScraperService {
         if (lateResults.length > 0 && onLateResults) {
           await onLateResults(task.nome, lateResults, totalMs);
         } else {
-          logger.debug(`🐢 [${task.nome}] concluiu em background sem resultados (${totalMs}ms)`);
+          logger.info(`🐢 [${task.nome}] concluiu em background sem resultados (${totalMs}ms)`);
         }
       })
       .catch(err => {
-        logger.debug(`🐢 [${task.nome}] erro no callback background: ${err instanceof Error ? err.message : 'erro'}`);
+        logger.warn(`🐢 [${task.nome}] erro no callback background: ${err instanceof Error ? err.message : 'erro'}`);
       });
 
     return { nome: task.nome, results: [], duration: Date.now() - task.start, timedOut: true };

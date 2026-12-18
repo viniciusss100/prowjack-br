@@ -68,6 +68,11 @@ export class CatalogProvider {
   private readonly MAX_STREAM_CACHE_SIZE = 5000;
 
   private readonly inFlightScraping: Set<string> = new Set();
+  private readonly inFlightLivePromises = new Map<string, Promise<Stream[]>>();
+  private readonly inFlightBackground = new Set<string>();
+  private readonly bgRefreshCooldown = new Map<string, number>();
+  private readonly BG_REFRESH_COOLDOWN_MS = 30 * 60 * 1000;
+  private readonly BG_REFRESH_COOLDOWN_MAX = 3000;
 
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
   private readonly CACHE_CLEANUP_INTERVAL = 5 * 60 * 1000;
@@ -160,41 +165,46 @@ export class CatalogProvider {
       return this.streamFormatter.sortStreamsByQuality(cached);
     }
 
+    const inFlightKey = this.generateInFlightKey(request, season, episode);
+    const existingLive = this.inFlightLivePromises.get(inFlightKey);
+    if (existingLive) {
+      this.logger.info('⏳ Aguardando scraping em andamento (coalescing)', {
+        inFlightKey,
+        imdbId: request.imdbId || request.id,
+      });
+      return existingLive;
+    }
+
     this.logger.debug('CATALOG_START', {
       cacheKey,
       temCache: false,
       request: { id: request.id, imdbId: request.imdbId, type: request.type }
     });
 
-    let uniqueStreams: Stream[] = [];
-
-    if (uniqueStreams.length === 0) {
-      const shouldScrape = await this.shouldAttemptScraping(request);
-      if (!shouldScrape) {
-        this.saveToCache(cacheKey, []);
-        return [];
-      }
-
-      this.markScrapingStart(request);
+    const livePromise = (async (): Promise<Stream[]> => {
+      this.markScrapingStart(request, season, episode);
       try {
         const scraped = await this.performIntelligentScraping(request, season, episode);
-        uniqueStreams = this.removeDuplicatesByInfoHash(scraped);
+        const uniqueStreams = this.removeDuplicatesByInfoHash(scraped);
+        const sorted = this.streamFormatter.sortStreamsByQuality(uniqueStreams);
+        sorted.forEach(s => metricsService.recordStreamReturned(request.type, this.extractStreamQuality(s)));
+        this.logger.info('📋 Catálogo', {
+          imdbId: request.imdbId || request.id,
+          season,
+          episode,
+          total: sorted.length,
+          qualidades: [...new Set(sorted.map(s => this.extractStreamQuality(s)))],
+        });
+        this.saveToCache(cacheKey, sorted);
+        return sorted;
       } finally {
-        this.markScrapingEnd(request);
+        this.markScrapingEnd(request, season, episode);
+        this.inFlightLivePromises.delete(inFlightKey);
       }
-    }
+    })();
 
-    const sorted = this.streamFormatter.sortStreamsByQuality(uniqueStreams);
-    sorted.forEach(s => metricsService.recordStreamReturned(request.type, this.extractStreamQuality(s)));
-    this.logger.info('📋 Catálogo', {
-      imdbId: request.imdbId || request.id,
-      season,
-      episode,
-      total: sorted.length,
-      qualidades: [...new Set(sorted.map(s => this.extractStreamQuality(s)))],
-    });
-    this.saveToCache(cacheKey, sorted);
-    return sorted;
+    this.inFlightLivePromises.set(inFlightKey, livePromise);
+    return livePromise;
   }
 
   private getLiveScraperSoftTimeoutMs(): number {
@@ -220,12 +230,12 @@ export class CatalogProvider {
       isAnime,
     };
 
-    const shouldScrape = await this.shouldAttemptScraping(request);
+    const shouldScrape = await this.shouldAttemptScraping(request, season, episode);
     if (!shouldScrape) {
       return { scraped: 0, saved: 0, skippedInFlight: true };
     }
 
-    this.markScrapingStart(request);
+    this.markScrapingStart(request, season, episode);
     try {
       // Warmer já roda em segundo plano — espera todos os scrapers sem corte rápido
       const { scrapedCount, valid } = await this.scrapeValidateAndSave(
@@ -233,7 +243,79 @@ export class CatalogProvider {
       );
       return { scraped: scrapedCount, saved: valid.length };
     } finally {
-      this.markScrapingEnd(request);
+      this.markScrapingEnd(request, season, episode);
+    }
+  }
+
+  /**
+   * Atualiza um título em segundo plano (sem bloquear a resposta servida do PostgreSQL)
+   * usando todas as fontes sem corte rápido, respeitando cooldown por item/episódio.
+   */
+  public async refreshInBackground(
+    request: any,
+    existingHashes?: Set<string>,
+    reason = 'stale_or_sparse'
+  ): Promise<void> {
+    const { season, episode } = this.extractSeasonEpisodeFromRequest(request);
+    const imdbId = this.extractBaseImdbId(request.imdbId || request.id);
+    if (!imdbId) return;
+
+    const bgKey = this.generateInFlightKey(request, season, episode);
+    const now = Date.now();
+    const lastRefresh = this.bgRefreshCooldown.get(bgKey);
+    if (lastRefresh && now - lastRefresh < this.BG_REFRESH_COOLDOWN_MS) {
+      return;
+    }
+    if (this.inFlightBackground.has(bgKey) || this.inFlightLivePromises.has(bgKey)) {
+      return;
+    }
+
+    if (this.bgRefreshCooldown.size >= this.BG_REFRESH_COOLDOWN_MAX) {
+      const firstKey = this.bgRefreshCooldown.keys().next().value;
+      if (firstKey) this.bgRefreshCooldown.delete(firstKey);
+    }
+    this.bgRefreshCooldown.set(bgKey, now);
+    this.inFlightBackground.add(bgKey);
+
+    const startedAt = Date.now();
+    try {
+      this.logger.info('🔄 Refresh em background iniciado', {
+        imdbId,
+        type: request.type,
+        season,
+        episode,
+        reason,
+        hashesNoBanco: existingHashes?.size ?? 0,
+      });
+
+      const { scrapedCount, valid } = await this.scrapeValidateAndSave(
+        request,
+        season,
+        episode,
+        0,
+        false,
+        existingHashes
+      );
+
+      if (valid.length > 0) {
+        this.invalidateStreamCacheForImdb(imdbId);
+      }
+
+      this.logger.info('🔄 Refresh em background concluído', {
+        imdbId,
+        season,
+        episode,
+        duracaoMs: Date.now() - startedAt,
+        candidatos: scrapedCount,
+        novosSalvos: valid.length,
+      });
+    } catch (err: any) {
+      this.logger.warn('🔄 Erro no refresh em background', {
+        imdbId,
+        error: err?.message || 'erro',
+      });
+    } finally {
+      this.inFlightBackground.delete(bgKey);
     }
   }
 
@@ -347,7 +429,8 @@ export class CatalogProvider {
     season?: number,
     episode?: number,
     softTimeoutMs = 0,
-    onlyFastSources = false
+    onlyFastSources = false,
+    skipExistingHashes?: Set<string>
   ): Promise<{
     scrapedCount: number;
     valid: ScrapedTorrent[];
@@ -416,26 +499,32 @@ export class CatalogProvider {
           });
 
           if (onlyNew.length === 0) {
-            this.logger.debug(`🐢 Background [${scraperName}] concluiu em ${durationMs}ms — todos hashes já existiam`, { imdbId });
+            this.logger.info(`🐢 Background [${scraperName}] concluiu em ${durationMs}ms | brutos=${lateResults.length} novos=0 (duplicados do lote rápido)`, { imdbId });
             return;
           }
 
-          const { valid } = await this.persistValidatedBatch(
+          const { valid, invalidCount } = await this.persistValidatedBatch(
             onlyNew, request, imdbId, finalSeason, finalEpisode, tmdb, mediaTypeEfetivo, isAnime
           );
 
           if (valid.length > 0) {
-            // Limpa cache em memória para a próxima consulta já ler os novos torrents do PostgreSQL
-            this.streamCache.delete(cacheKey);
+            // Limpa cache em memória para todo o imdbId (inclui packs de temporada)
+            if (imdbId) {
+              this.invalidateStreamCacheForImdb(imdbId);
+            } else {
+              this.streamCache.delete(cacheKey);
+            }
             this.logger.info(`🐢 Background [${scraperName}] salvou ${valid.length} novos torrents no Postgres`, {
               imdbId,
               season: finalSeason,
               episode: finalEpisode,
               durationMs,
+              brutos: lateResults.length,
               candidatosNovos: onlyNew.length,
+              rejeitados: invalidCount,
             });
           } else {
-            this.logger.debug(`🐢 Background [${scraperName}] concluiu em ${durationMs}ms — 0 válidos após filtro`, { imdbId });
+            this.logger.info(`🐢 Background [${scraperName}] concluiu em ${durationMs}ms | brutos=${lateResults.length} novos=${onlyNew.length} salvos=0 (rejeitados=${invalidCount})`, { imdbId });
           }
         } catch (err: any) {
           this.logger.warn(`🐢 Background [${scraperName}] erro ao persistir tardios: ${err?.message || 'erro'}`);
@@ -474,8 +563,16 @@ export class CatalogProvider {
       }
       resolveFastBatchReady();
 
+      const torrentsParaValidar = skipExistingHashes && skipExistingHashes.size > 0
+        ? uniqueTorrents.filter(t => !t.infoHash || !skipExistingHashes.has(t.infoHash.toLowerCase()))
+        : uniqueTorrents;
+
+      if (torrentsParaValidar.length === 0) {
+        return { scrapedCount: uniqueTorrents.length, valid: [], finalSeason, finalEpisode, tmdbYear: tmdb.imdbTitles?.year };
+      }
+
       const { valid, invalidCount } = await this.persistValidatedBatch(
-        uniqueTorrents, request, imdbId, finalSeason, finalEpisode, tmdb, mediaTypeEfetivo, isAnime
+        torrentsParaValidar, request, imdbId, finalSeason, finalEpisode, tmdb, mediaTypeEfetivo, isAnime
       );
 
       if (valid.length === 0) {
@@ -828,14 +925,34 @@ export class CatalogProvider {
     return `${request.imdbId || request.id}|${request.type}|${season ?? ''}|${episode ?? ''}`;
   }
 
-  private getFromCache(key: string): Stream[] | null {
-    const cached = this.getFromMap(this.streamCache, key, this.STREAM_TTL);
-    if (cached !== null) {
-      metricsService.recordCacheHit();
-      return cached;
+  private generateInFlightKey(request: any, season?: number, episode?: number): string {
+    const base = this.extractBaseImdbId(request.imdbId || request.id) || request.id;
+    return `${base}:${request.type}:${season ?? ''}:${episode ?? ''}`;
+  }
+
+  private invalidateStreamCacheForImdb(imdbId: string): void {
+    const prefix = `${imdbId}|`;
+    for (const key of this.streamCache.keys()) {
+      if (key.startsWith(prefix)) {
+        this.streamCache.delete(key);
+      }
     }
-    metricsService.recordCacheMiss();
-    return null;
+  }
+
+  private getFromCache(key: string): Stream[] | null {
+    const entry = this.streamCache.get(key);
+    if (!entry) {
+      metricsService.recordCacheMiss();
+      return null;
+    }
+    const ttl = entry.isEmpty ? this.STREAM_EMPTY_TTL : this.STREAM_TTL;
+    if (Date.now() - entry.timestamp > ttl) {
+      this.streamCache.delete(key);
+      metricsService.recordCacheMiss();
+      return null;
+    }
+    metricsService.recordCacheHit();
+    return entry.data;
   }
 
   private saveToCache(key: string, streams: Stream[]): void {
@@ -852,18 +969,18 @@ export class CatalogProvider {
     }
   }
 
-  private async shouldAttemptScraping(request: any): Promise<boolean> {
-    const key = `${this.extractBaseImdbId(request.imdbId || request.id) || request.id}:${request.type}`;
+  private async shouldAttemptScraping(request: any, season?: number, episode?: number): Promise<boolean> {
+    const key = this.generateInFlightKey(request, season, episode);
     return !this.inFlightScraping.has(key);
   }
 
-  private markScrapingStart(request: any): void {
-    const key = `${this.extractBaseImdbId(request.imdbId || request.id) || request.id}:${request.type}`;
+  private markScrapingStart(request: any, season?: number, episode?: number): void {
+    const key = this.generateInFlightKey(request, season, episode);
     this.inFlightScraping.add(key);
   }
 
-  private markScrapingEnd(request: any): void {
-    const key = `${this.extractBaseImdbId(request.imdbId || request.id) || request.id}:${request.type}`;
+  private markScrapingEnd(request: any, season?: number, episode?: number): void {
+    const key = this.generateInFlightKey(request, season, episode);
     this.inFlightScraping.delete(key);
   }
 
@@ -879,15 +996,16 @@ export class CatalogProvider {
         if (m) hash = m[1].toLowerCase();
       }
 
-      if (!hash) hash = (s.title || s.name || 'unknown').toLowerCase();
+      const streamText = s.description || s.title || '';
+      if (!hash) hash = (streamText || s.name || 'unknown').toLowerCase();
 
       let quality = (s.behaviorHints as any)?.streamQuality || '';
       if (!quality && s.name) {
         const qm = s.name.match(/\b(\d{3,4}p|4k|uhd|hd|sd)\b/i);
         if (qm) quality = qm[1].toLowerCase();
       }
-      if (!quality && s.title) {
-        quality = this.qualityDetector.extractBestQuality(s.title) || 'unknown';
+      if (!quality && streamText) {
+        quality = this.qualityDetector.extractBestQuality(streamText) || 'unknown';
       }
       if (!quality) quality = 'unknown';
 
@@ -902,7 +1020,7 @@ export class CatalogProvider {
 
   private extractStreamQuality(stream: Stream): string {
     return (stream.behaviorHints as any)?.streamQuality ||
-      this.qualityDetector.extractBestQuality(stream.name || stream.title || '') ||
+      this.qualityDetector.extractBestQuality(stream.name || stream.description || stream.title || '') ||
       'unknown';
   }
 
