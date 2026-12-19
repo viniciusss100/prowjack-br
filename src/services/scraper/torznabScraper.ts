@@ -84,7 +84,7 @@ const MULTI_LANG_LIST_POR_REGEX =
 
 // Grupos/trackers brasileiros conhecidos em releases DUAL sem "Dublado" no nome (inclui grupos BR de anime)
 const KNOWN_BR_DUAL_GROUP_REGEX =
-  /(?<![a-z0-9])(?:bludv|comandotorrents|wolverdon|wolverdonfilmes|lapumia|starckfilmes|redetorrent|semtorrent|memoriadatv|andrehsa|hiro360|douglasvip|lucas[\s._-]?firmo|dual[\s._-]?asm|dual[\s._-]?sf|dual[\s._-]?kldr|anitsu|iceblue|darkmahou|subanimes|animestc)(?![a-z0-9])/i;
+  /(?<![a-z0-9])(?:bludv|comandotorrents|wolverdon|wolverdonfilmes|lapumia|starckfilmes|redetorrent|semtorrent|memoriadatv|andrehsa|hiro360|douglasvip|lucas[\s._-]?firmo|bioma|ninasat|luanharper|dual[\s._-]?(?:asm|sf|kldr?|pia|btm|tdf|hdr|bludv|comando|lapumia|wolverdon)|anitsu|iceblue|darkmahou|subanimes|animestc)(?![a-z0-9])/i;
 
 // Grupos/tags de anime estritamente legendados (sem dublagem PT, salvo se RemuxDB confirmar áudio PT real)
 const ANIME_SUB_ONLY_MARKER_REGEX =
@@ -113,6 +113,19 @@ function qualityRank(q: string): number {
   if (lower === '720p') return 2;
   if (lower === '480p') return 1;
   return 0;
+}
+
+function normalizeReleaseKey(name: string): string {
+  if (!name) return '';
+  return name
+    .trim()
+    .replace(/^(?:https?:\/\/)?(?:www\.)?[a-z0-9-]+\.[a-z]{2,6}(?:\.br)?\s*[-–—:]\s*/i, '')
+    .replace(/\.(?:mkv|mp4|avi|mov|wmv|m4v|webm|ts|m2ts)$/i, '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
 }
 
 function extractInfoHashFromText(text: string): string | null {
@@ -296,12 +309,14 @@ async function searchTorznabEndpoint(options: {
         ? {
             t: 'tvsearch',
             imdbid: imdbDigits,
+            limit: 500,
             ...(targetSeason !== undefined ? { season: targetSeason } : {}),
             ...(targetEpisode !== undefined ? { ep: targetEpisode } : {}),
           }
         : {
             t: 'movie',
             imdbid: imdbDigits,
+            limit: 500,
           };
 
     // Roda em paralelo: consulta Torznab (com fallback automático se configurado) + versões RemuxDB
@@ -338,29 +353,46 @@ async function searchTorznabEndpoint(options: {
       const seasonOnlyParams: Record<string, string | number> = {
         t: 'tvsearch',
         imdbid: imdbDigits,
+        limit: 500,
         ...(targetSeason !== undefined ? { season: targetSeason } : {}),
       };
       rawItems = await fetchTorznabXml(baseUrl, seasonOnlyParams).catch(() => []);
     }
 
-    // Indexa hashes do RemuxDB com faixa de áudio PT e (para animes) hashes com legenda PT confirmada
+    // Indexa versões do RemuxDB com faixa de áudio PT (e legenda PT para animes) por:
+    // 1) torrent_info_hash (fontes torrent)
+    // 2) filename normalizado (captura também fontes Usenet/NZB com o mesmo release exato, ex.: BiOMA/PiA)
     const remuxPtMap = new Map<string, RemuxDbEnrichment>();
+    const remuxPtByFile = new Map<string, RemuxDbEnrichment>();
     const remuxPtSubMap = new Map<string, RemuxDbEnrichment>();
+    const remuxPtSubByFile = new Map<string, RemuxDbEnrichment>();
+
     for (const v of remuxVersions) {
       const enrichment = remuxSvc.extractEnrichment(v);
       if (!enrichment.hasPortugueseAudio && !(isAnime && enrichment.hasPortugueseSubtitles)) continue;
+
       for (const s of v.sources || []) {
-        const h = s.torrent_info_hash?.toLowerCase();
-        if (!h || !/^[a-f0-9]{40}$/.test(h)) continue;
         const enrichedWithFile = {
           ...enrichment,
           realFilename: s.filename || enrichment.realFilename,
         };
-        if (enrichment.hasPortugueseAudio && !remuxPtMap.has(h)) {
-          remuxPtMap.set(h, enrichedWithFile);
+        const h = s.torrent_info_hash?.toLowerCase();
+        if (h && /^[a-f0-9]{40}$/.test(h)) {
+          if (enrichment.hasPortugueseAudio && !remuxPtMap.has(h)) {
+            remuxPtMap.set(h, enrichedWithFile);
+          }
+          if (isAnime && enrichment.hasPortugueseSubtitles && !remuxPtSubMap.has(h)) {
+            remuxPtSubMap.set(h, enrichedWithFile);
+          }
         }
-        if (isAnime && enrichment.hasPortugueseSubtitles && !remuxPtSubMap.has(h)) {
-          remuxPtSubMap.set(h, enrichedWithFile);
+        const fileKey = s.filename ? normalizeReleaseKey(s.filename) : '';
+        if (fileKey.length >= 12) {
+          if (enrichment.hasPortugueseAudio && !remuxPtByFile.has(fileKey)) {
+            remuxPtByFile.set(fileKey, enrichedWithFile);
+          }
+          if (isAnime && enrichment.hasPortugueseSubtitles && !remuxPtSubByFile.has(fileKey)) {
+            remuxPtSubByFile.set(fileKey, enrichedWithFile);
+          }
         }
       }
     }
@@ -427,7 +459,10 @@ async function searchTorznabEndpoint(options: {
       if (seenDubHashes.has(item.infoHash)) continue;
       if (isBadRelease(item.title)) continue;
 
-      const remuxPt = remuxPtMap.get(item.infoHash);
+      const itemFileKey = normalizeReleaseKey(item.title);
+      const remuxPt =
+        remuxPtMap.get(item.infoHash) ||
+        (itemFileKey.length >= 12 ? remuxPtByFile.get(itemFileKey) : undefined);
       const titleNorm = item.title.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
       // Se é grupo/tag tipicamente sub-only (ex.: Erai-raws, SubsPlease, Multiple Subtitle),
       // só entra na Fase 1 (dublado) se o RemuxDB confirmar faixa de ÁUDIO PT real ou se tiver "Dublado" explícito.
@@ -458,7 +493,10 @@ async function searchTorznabEndpoint(options: {
         if (seenSubHashes.has(item.infoHash)) continue;
         if (isBadReleaseForAnime(item.title)) continue;
 
-        const remuxSub = remuxPtSubMap.get(item.infoHash);
+        const itemFileKey = normalizeReleaseKey(item.title);
+        const remuxSub =
+          remuxPtSubMap.get(item.infoHash) ||
+          (itemFileKey.length >= 12 ? remuxPtSubByFile.get(itemFileKey) : undefined);
         const titleNorm = item.title.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
         const hasAnimeSubSignal = ANIME_SUB_GROUP_OR_TAG_REGEX.test(titleNorm);
 
@@ -491,8 +529,10 @@ async function searchTorznabEndpoint(options: {
       markNegative(cacheKey);
     }
 
+    const remuxPtCount = Math.max(remuxPtMap.size, remuxPtByFile.size);
+    const remuxSubCount = Math.max(remuxPtSubMap.size, remuxPtSubByFile.size);
     logger.info(
-      `${sourceLabel}: ${finalResults.length} ${usingSubFallback ? 'Anime Legendado (fallback)' : 'PT/Multi'} (de ${rawItems.length} brutos, ${remuxPtMap.size} áudio PT / ${remuxPtSubMap.size} leg PT no RemuxDB) em ${Date.now() - start}ms | ${imdbId}`
+      `${sourceLabel}: ${finalResults.length} ${usingSubFallback ? 'Anime Legendado (fallback)' : 'PT/Multi'} (de ${rawItems.length} brutos, ${remuxPtCount} áudio PT / ${remuxSubCount} leg PT no RemuxDB) em ${Date.now() - start}ms | ${imdbId}`
     );
     return finalResults;
   } catch (err: any) {
