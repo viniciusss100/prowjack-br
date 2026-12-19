@@ -82,9 +82,47 @@ const EXPLICIT_PT_TITLE_REGEX =
 const MULTI_LANG_LIST_POR_REGEX =
   /(?:eng|fre|fra|ger|deu|ita|spa|lat|latino|castellano|rus|hin|hindi|jpn|cze|pol|hun|tur)[\s._-]+por(?:[\s._-]+|$)|(?:^|[\s._-])por[\s._-]+(?:eng|fre|fra|ger|deu|ita|spa|lat|latino|castellano|rus|hin|hindi|jpn|cze|pol|hun|tur)/i;
 
-// Grupos/trackers brasileiros conhecidos em releases DUAL sem "Dublado" no nome (inclui grupos BR de anime)
-const KNOWN_BR_DUAL_GROUP_REGEX =
-  /(?<![a-z0-9])(?:bludv|comandotorrents|wolverdon|wolverdonfilmes|lapumia|starckfilmes|redetorrent|semtorrent|memoriadatv|andrehsa|hiro360|douglasvip|lucas[\s._-]?firmo|bioma|ninasat|luanharper|dual[\s._-]?(?:asm|sf|kldr?|pia|btm|tdf|hdr|bludv|comando|lapumia|wolverdon)|anitsu|iceblue|darkmahou|subanimes|animestc)(?![a-z0-9])/i;
+// Grupos/trackers brasileiros inconfundíveis (mesmo sem "DUAL-" imediatamente antes)
+const KNOWN_BR_STANDALONE_GROUP_REGEX =
+  /(?<![a-z0-9])(?:bludv|comandotorrents|wolverdon|wolverdonfilmes|lapumia|starckfilmes|redetorrent|semtorrent|memoriadatv|andrehsa|hiro360|douglasvip|lucas[\s._-]?firmo|bioma|ninasat|luanharper|micoleaodublado|piratadigital|amantedoharpia|oscarniemeyer|spaghettimancer|xiquexique|brremux|rarbr|anitsu|iceblue|darkmahou|subanimes|animestc)(?![a-z0-9])/i;
+
+// Grupos brasileiros que usam a convenção "DUAL-<grupo>" (ex.: DUAL-BiOMA, DUAL-PiA, DUAL-RptK)
+const KNOWN_BR_DUAL_TAG_GROUPS = [
+  '100real', '3lton', '7sprite7', 'aconduta', 'adamantium', 'alfahd', 'amantedoharpia',
+  'andrehsa', 'anitsu', 'anonimo', 'anonymous07', 'asm', 'asy', 'azx', 'bad', 'bdc',
+  'big', 'bioma', 'bludv', 'bnd', 'brhd', 'brremux', 'brt', 'bs', 'btm', 'byjames',
+  'byoutou', 'c', 'c0ral', 'c76', 'cbr', 'chronod', 'comando', 'cory', 'ct', 'cypher',
+  'cza', 'dalmaciojr', 'dks', 'dm', 'domlara', 'dsb', 'eck', 'eduvaldxd', 'elm4g0',
+  'emmid', 'eri', 'estagiario', 'extr3muss', 'fabr', 'fantasma223', 'ff', 'fido',
+  'filehd', 'fly', 'foxx', 'franceira', 'franzopl', 'freddiegellar', 'freedomhd',
+  'frncr', 'fusion', 'g4ris', 'gjumandi', 'gmn', 'gong', 'got', 'gris', 'gueira',
+  'hdr', 'inss', 'izards', 'jk', 'jkr', 'joekerr', 'jus', 'kallango', 'kld', 'kldr',
+  'lapumia', 'lcd', 'levaculik', 'lmb', 'ltda', 'luanharper', 'lucano22', 'lukas',
+  'madruga', 'master', 'mdg', 'mdl', 'mico', 'micoleaodublado', 'mlh', 'n3g4n',
+  'netope', 'nex', 'ninasat', 'nogroup', 'nous3r', 'ntz', 'olympus', 'oscarniemeyer',
+  'pd', 'pf', 'pia', 'piratadigital', 'plushd', 'potatin', 'princeputt20', 'professorx',
+  'rarbr', 'riper', 'rk', 'rlee', 'rmb', 'ro455', 'rptk', 'sacerdoti', 'sf', 'sh4down',
+  'shaka', 'shelby', 'sherlock', 'sigla', 'siz3d', 'spaghettimancer', 'tars', 'tdf',
+  'thecs', 'thr', 'tijuco', 'titans', 'tontom', 'toonshub', 'tossato', 'treecher',
+  'troidex', 'tupac', 'unknown96', 'upd', 'varyg', 'vnlls', 'wastake', 'witchhunter',
+  'wolverdon', 'wtv', 'wyrm', 'xar', 'xiquexique', 'xprince00', 'yatogam1', 'zmg', 'znm',
+];
+
+const BR_DUAL_LONG_GROUPS = KNOWN_BR_DUAL_TAG_GROUPS.filter(g => g.length >= 3);
+const BR_DUAL_SHORT_GROUPS = KNOWN_BR_DUAL_TAG_GROUPS.filter(g => g.length < 3);
+
+const KNOWN_BR_DUAL_TAG_LONG_REGEX = new RegExp(
+  `(?<![a-z0-9])dual[\\s._-]?(?:${BR_DUAL_LONG_GROUPS.join('|')})(?![a-z0-9])`,
+  'i'
+);
+
+const KNOWN_BR_DUAL_TAG_SHORT_REGEX = new RegExp(
+  `(?<![a-z0-9])(?:dual[-._](?:${BR_DUAL_SHORT_GROUPS.join('|')})(?![a-z0-9])|dual\\s+(?:${BR_DUAL_SHORT_GROUPS.join('|')})(?=\\s*(?:\\.(?:mkv|mp4|avi)|\\[|\\(|$)))`,
+  'i'
+);
+
+// Grupo PiA (BR): aceita "-PiA" no final do release (com ou sem "DUAL" imediatamente antes)
+const KNOWN_BR_PIA_SUFFIX_REGEX = /(?<![a-z0-9])(?:dual[\s._-]?pia|-pia)(?=\s*(?:\.(?:mkv|mp4|avi)|\[|\(|$))/i;
 
 // Grupos/tags de anime estritamente legendados (sem dublagem PT, salvo se RemuxDB confirmar áudio PT real)
 const ANIME_SUB_ONLY_MARKER_REGEX =
@@ -228,8 +266,11 @@ function hasExplicitPortugueseSignal(item: ParsedTorznabItem): boolean {
   const titleNorm = item.title.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   if (EXPLICIT_PT_TITLE_REGEX.test(titleNorm)) return true;
   if (MULTI_LANG_LIST_POR_REGEX.test(titleNorm)) return true;
-  if (KNOWN_BR_DUAL_GROUP_REGEX.test(titleNorm)) return true;
-  if (item.site && KNOWN_BR_DUAL_GROUP_REGEX.test(item.site)) return true;
+  if (KNOWN_BR_STANDALONE_GROUP_REGEX.test(titleNorm)) return true;
+  if (KNOWN_BR_DUAL_TAG_LONG_REGEX.test(titleNorm)) return true;
+  if (KNOWN_BR_DUAL_TAG_SHORT_REGEX.test(titleNorm)) return true;
+  if (KNOWN_BR_PIA_SUFFIX_REGEX.test(titleNorm)) return true;
+  if (item.site && KNOWN_BR_STANDALONE_GROUP_REGEX.test(item.site)) return true;
   return false;
 }
 
