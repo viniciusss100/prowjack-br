@@ -535,7 +535,10 @@ export class AutoMagnetService {
         return { success: true, status: existingTorrent.status || 'downloading', message: `Download: ${existingTorrent.status}` };
       }
 
-      const torrentId = await torboxService.addMagnet(magnetData.magnet, apiKey);
+      const { torrentId, isQueued } = await torboxService.addMagnet(magnetData.magnet, apiKey);
+      if (isQueued) {
+        return { success: true, status: 'queued', message: 'Torrent na fila do Torbox, aguardando processamento' };
+      }
       try {
         const torrentInfo = await torboxService.getTorrentInfo(torrentId, apiKey);
         let streamLink: string | null = null;

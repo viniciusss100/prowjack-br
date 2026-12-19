@@ -10,12 +10,33 @@ import { analisarMagnet } from '../magnet/magnetHelper.js';
 import { normalizarTexto, extrairAno } from '../titulos/TechnicalWords.js';
 import { QualityDetector } from '../lib/qualityDetector.js';
 
+import { hashApiKeyForCache } from '../utils/configCrypto.js';
+
+const DEFAULT_PUBLIC_TRACKERS = [
+  'udp://tracker.opentrackr.org:1337/announce',
+  'udp://open.stealth.si:80/announce',
+  'udp://tracker.torrent.eu.org:451/announce',
+  'udp://exodus.desync.com:6969/announce',
+  'udp://explodie.org:6969/announce',
+];
+
+function ensureMagnetTrackers(magnetLink: string): string {
+  if (!magnetLink || /[&?]tr=/i.test(magnetLink)) return magnetLink;
+  const trackers = DEFAULT_PUBLIC_TRACKERS
+    .map(tr => `&tr=${encodeURIComponent(tr)}`)
+    .join('');
+  return `${magnetLink}${trackers}`;
+}
+
 interface TorboxError {
   error?: string;
   detail?: string;
 }
 
 interface TorboxCreateTorrentResponse {
+  success?: boolean;
+  error?: string;
+  detail?: string;
   data?: {
     torrent_id?: number;
     id?: number;
@@ -25,6 +46,7 @@ interface TorboxCreateTorrentResponse {
   torrent_id?: number;
   id?: number;
   hash?: string;
+  queued_id?: number;
 }
 
 interface TorboxListResponse {
@@ -173,71 +195,119 @@ export class TorboxService {
     return client;
   }
 
-  async addMagnet(magnetLink: string, apiKey: string): Promise<string> {
+  private getQueuedCacheKey(apiKey: string, hash: string): string {
+    return `${hashApiKeyForCache(apiKey)}:${hash.toLowerCase()}`;
+  }
+
+  async addMagnet(magnetLink: string, apiKey: string): Promise<{ torrentId: string; isQueued: boolean }> {
     this.validateMagnetLink(magnetLink);
     const client = this.createHttpClient(apiKey);
 
     const dadosMagnet = await analisarMagnet(magnetLink);
     const hash = dadosMagnet?.infoHash?.toLowerCase() || 'unknown';
     const nome = dadosMagnet?.nome || this.titleCache.get(hash)?.[0] || '';
+    const magnetWithTrackers = ensureMagnetTrackers(magnetLink);
 
     this.logger.debug('addMagnet: início', { magnetHash: hash, nome });
 
-    try {
-      const body = new URLSearchParams();
-      body.append('magnet', magnetLink);
-
+    const submitCreate = async (asQueued: boolean): Promise<AxiosResponse<TorboxCreateTorrentResponse>> => {
+      const form = new FormData();
+      form.append('magnet', magnetWithTrackers);
+      form.append('seed', '1');
+      form.append('allow_zip', 'true');
       if (nome) {
-        body.append('name', nome);
+        form.append('name', nome.substring(0, 200));
+      }
+      if (asQueued) {
+        form.append('as_queued', 'true');
       }
 
-      const response = await this.retryableRequest<TorboxCreateTorrentResponse>(
-        () => client.post('/torrents/createtorrent', body.toString(), {
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+      return this.retryableRequest<TorboxCreateTorrentResponse>(
+        () => client.post('/torrents/createtorrent', form, {
+          headers: { 'Content-Type': undefined as any },
         }),
-        'addMagnet'
+        asQueued ? 'addMagnet(as_queued)' : 'addMagnet'
       );
+    };
 
-      const torrentId = response.data?.torrent_id
-        || response.data?.id
-        || response.data?.data?.torrent_id
-        || response.data?.data?.id
-        || response.data?.data?.queued_id;
+    const parseCreateResponse = (data: TorboxCreateTorrentResponse | undefined): { torrentId?: string; isQueued: boolean } => {
+      const directId = data?.torrent_id || data?.id || data?.data?.torrent_id || data?.data?.id;
+      if (directId) return { torrentId: String(directId), isQueued: false };
+      const queuedId = data?.queued_id || data?.data?.queued_id;
+      if (queuedId) return { torrentId: String(queuedId), isQueued: true };
+      return { isQueued: false };
+    };
 
-      this.logger.debug('addMagnet: resposta recebida', { responseData: response.data, torrentId });
+    try {
+      let response: AxiosResponse<TorboxCreateTorrentResponse>;
+      try {
+        response = await submitCreate(false);
+        const bodyErr = `${response.data?.error || ''} ${response.data?.detail || ''}`;
+        if (response.data?.success === false && /active_limit|concurrency|limit|slot|queue/i.test(bodyErr)) {
+          this.logger.info('Limite de downloads ativos no Torbox — reenfileirando com as_queued=true', {
+            magnetHash: hash.substring(0, 16),
+            detail: bodyErr.trim().substring(0, 120),
+          });
+          response = await submitCreate(true);
+        }
+      } catch (firstErr: any) {
+        const errMsg = firstErr instanceof Error ? firstErr.message : '';
+        if (/active_limit|concurrency|maximum active|active download limit|cooldown|too many/i.test(errMsg)) {
+          this.logger.info('Limite de downloads ativos no Torbox (HTTP error) — tentando com as_queued=true', {
+            magnetHash: hash.substring(0, 16),
+            error: errMsg.substring(0, 120),
+          });
+          response = await submitCreate(true);
+        } else {
+          throw firstErr;
+        }
+      }
 
-      if (torrentId) {
-        if (hash !== 'unknown') {
-          TorboxService.queuedTorrentCache.set(hash, String(torrentId));
+      const parsed = parseCreateResponse(response.data);
+      this.logger.debug('addMagnet: resposta recebida', { responseData: response.data, ...parsed });
+
+      if (parsed.torrentId) {
+        if (hash !== 'unknown' && !parsed.isQueued) {
+          TorboxService.queuedTorrentCache.set(this.getQueuedCacheKey(apiKey, hash), parsed.torrentId);
         }
 
         this.logger.info('Magnet adicionado ao Torbox', {
-          torrentId,
+          torrentId: parsed.torrentId,
+          isQueued: parsed.isQueued,
           magnetHash: hash,
           nomeMagnet: nome?.substring(0, 80) || 'N/A',
-          campoEncontrado: response.data?.torrent_id ? 'torrent_id' :
-            response.data?.id ? 'id' :
-              response.data?.data?.torrent_id ? 'data.torrent_id' :
-                response.data?.data?.id ? 'data.id' : 'data.queued_id'
+          detail: response.data?.detail || undefined,
         });
 
-        return String(torrentId);
+        return { torrentId: parsed.torrentId, isQueued: parsed.isQueued };
       }
 
-      throw new Error('Formato de resposta inválido do createtorrent: ' + JSON.stringify(response.data));
+      const detail = response.data?.detail || response.data?.error || JSON.stringify(response.data);
+      throw new Error(`createtorrent sem torrent_id: ${detail}`);
     } catch (error) {
       if (error instanceof StreamStatusException) throw error;
 
       const msg = error instanceof Error ? error.message : '';
-      if (/already queued/i.test(msg)) {
-        const cachedId = hash !== 'unknown' ? TorboxService.queuedTorrentCache.get(hash) : undefined;
+      if (/already queued|already exists|already added|duplicate/i.test(msg)) {
+        const cachedId = hash !== 'unknown'
+          ? TorboxService.queuedTorrentCache.get(this.getQueuedCacheKey(apiKey, hash))
+          : undefined;
         if (cachedId) {
           this.logger.info('Magnet já na fila, usando ID cacheado', {
             torrentId: cachedId,
-            magnetHash: hash?.substring(0, 16),
+            magnetHash: hash.substring(0, 16),
           });
-          return cachedId;
+          return { torrentId: cachedId, isQueued: false };
         }
+        if (hash !== 'unknown') {
+          const existing = await this.findExistingTorrent(hash, apiKey).catch(() => null);
+          if (existing?.id) {
+            const eid = String(existing.id);
+            TorboxService.queuedTorrentCache.set(this.getQueuedCacheKey(apiKey, hash), eid);
+            return { torrentId: eid, isQueued: false };
+          }
+        }
+        return { torrentId: 'queued', isQueued: true };
       }
 
       this.logger.error('Falha ao adicionar magnet ao Torbox', {
@@ -557,9 +627,14 @@ export class TorboxService {
         throw new StreamStatusException(staticResponse, info.download_state, Math.round(info.progress * 100), `Status: ${info.download_state}`);
       }
 
-      if (!this.isReadyStatus(info.download_state)) {
-        this.logger.debug('getStreamLinkForTorrent: ainda baixando', { status: info.download_state, progress: info.progress });
-        throw new StreamStatusException(StaticResponse.DOWNLOADING, info.download_state, Math.round(info.progress * 100), 'Aguardando download');
+      if (!this.isTorrentReady(info)) {
+        this.logger.debug('getStreamLinkForTorrent: ainda baixando/indisponível', {
+          status: info.download_state,
+          progress: info.progress,
+          downloadPresent: info.download_present,
+          filesCount: info.files?.length || 0,
+        });
+        throw new StreamStatusException(StaticResponse.DOWNLOADING, info.download_state, Math.round((info.progress || 0) * 100), 'Aguardando download');
       }
 
       const files = info.files || [];
@@ -788,26 +863,45 @@ export class TorboxService {
     const hashLower = hash.toLowerCase();
     this.logger.debug('processTorrent: início', { magnetHash: hashLower.substring(0, 16) });
     try {
-      const cachedId = hash !== 'unknown' ? TorboxService.queuedTorrentCache.get(hashLower) : undefined;
+      const cacheKey = hash !== 'unknown' ? this.getQueuedCacheKey(apiKey, hashLower) : undefined;
+      const cachedId = cacheKey ? TorboxService.queuedTorrentCache.get(cacheKey) : undefined;
       if (cachedId) {
         this.logger.debug('processTorrent: ID cacheado encontrado', { torrentId: cachedId });
         try {
           const info = await this.getTorrentInfo(cachedId, apiKey);
-          const ready = this.isReadyStatus(info.download_state);
-          this.logger.info('Usando torrent cacheado', { torrentId: cachedId, status: info.download_state, ready });
-          return { added: true, ready, status: info.download_state, torrentId: cachedId, progress: Math.round(info.progress * 100), info };
+          const ready = this.isTorrentReady(info);
+          this.logger.info('Usando torrent cacheado', {
+            torrentId: cachedId,
+            status: info.download_state,
+            downloadPresent: info.download_present,
+            filesCount: info.files?.length || 0,
+            ready,
+          });
+          return { added: true, ready, status: info.download_state, torrentId: cachedId, progress: Math.round((info.progress || 0) * 100), info };
         } catch (err) {
+          if (cacheKey) TorboxService.queuedTorrentCache.delete(cacheKey);
           this.logger.warn('Falha ao obter info do cache, tentando adicionar novamente', { torrentId: cachedId, error: (err as Error).message });
         }
       }
 
       this.logger.debug('processTorrent: adicionando magnet');
-      const id = await this.addMagnet(magnetLink, apiKey);
+      const { torrentId: id, isQueued } = await this.addMagnet(magnetLink, apiKey);
+      if (isQueued) {
+        this.logger.info('Magnet enfileirado no Torbox (as_queued)', { torrentId: id });
+        return { added: true, ready: false, status: 'queued', torrentId: id, progress: 0 };
+      }
+
       try {
         const info = await this.getTorrentInfo(id, apiKey);
-        const ready = this.isReadyStatus(info.download_state);
-        this.logger.info('Magnet processado e info obtida', { torrentId: id, status: info.download_state, ready });
-        return { added: true, ready, status: info.download_state, torrentId: id, progress: Math.round(info.progress * 100), info };
+        const ready = this.isTorrentReady(info);
+        this.logger.info('Magnet processado e info obtida', {
+          torrentId: id,
+          status: info.download_state,
+          downloadPresent: info.download_present,
+          filesCount: info.files?.length || 0,
+          ready,
+        });
+        return { added: true, ready, status: info.download_state, torrentId: id, progress: Math.round((info.progress || 0) * 100), info };
       } catch (infoErr) {
         this.logger.warn('getTorrentInfo falhou, torrent provavelmente em fila', {
           torrentId: id,
@@ -945,8 +1039,23 @@ export class TorboxService {
     return q;
   }
 
+  private isTorrentReady(info: TorboxTorrentInfo): boolean {
+    const state = (info.download_state || '').toLowerCase();
+    if (this.staticResponseService.getResponseForTorboxStatus(state) !== null) {
+      return false;
+    }
+    const hasFiles = Array.isArray(info.files) && info.files.length > 0;
+    if (!hasFiles) return false;
+    if (info.download_present === true) return true;
+    const readyStates = ['cached', 'completed', 'ready', 'seeding', 'uploading'];
+    return readyStates.some(s => state.includes(s)) && (info.progress ?? 0) >= 1;
+  }
+
   private isReadyStatus(status: string): boolean {
-    return this.staticResponseService.getResponseForTorboxStatus(status) === null;
+    const state = (status || '').toLowerCase();
+    if (this.staticResponseService.getResponseForTorboxStatus(state) !== null) return false;
+    const readyStates = ['cached', 'completed', 'ready', 'seeding', 'uploading'];
+    return readyStates.some(s => state.includes(s));
   }
 
   private async retryableRequest<T>(

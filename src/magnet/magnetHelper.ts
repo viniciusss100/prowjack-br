@@ -51,10 +51,30 @@ export async function analisarMagnet(magnet: string): Promise<DadosMagnet | null
 
 let runtimeBaseUrl: string | undefined;
 
-export function setRuntimeBaseUrl(url: string): void {
-  if (url && url.trim().length > 0) {
-    runtimeBaseUrl = url.replace(/\/+$/, '');
+function isInternalHostUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase();
+    return (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      !host.includes('.')
+    );
+  } catch {
+    return true;
   }
+}
+
+export function setRuntimeBaseUrl(url: string): void {
+  if (!url || !url.trim()) return;
+  const normalized = url.trim().replace(/\/+$/, '');
+  // Não sobrescreve uma URL pública HTTPS já conhecida com um host interno Docker (ex.: http://brasilrd:7000)
+  if (runtimeBaseUrl && !isInternalHostUrl(runtimeBaseUrl) && isInternalHostUrl(normalized)) {
+    return;
+  }
+  runtimeBaseUrl = normalized;
 }
 
 // ── Geracao de URL de resolucao ───────────────────────────────────────

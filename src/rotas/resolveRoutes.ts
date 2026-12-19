@@ -63,12 +63,23 @@ function safeDecodeURIComponent(value: string): string {
     }
 }
 
-function sendStatusVideo(res: any, resolveLogger: Logger, requestId: string, videoUrl: string) {
+function resolveRequestBaseUrl(req: any): string {
+    const configured = (process.env.BASE_URL || '').trim().replace(/\/+$/, '');
+    if (configured) return configured;
+    const protocol = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+    const host = req.get('host') || 'localhost:7000';
+    return `${protocol}://${host}`;
+}
+
+function sendStatusVideo(res: any, resolveLogger: Logger, requestId: string, videoUrl: string, baseUrl?: string) {
     const filename = videoUrl.split('/').pop() || 'downloading_v2.mp4';
-    resolveLogger.info('🎬 ENVIANDO vídeo de status DIRETO (redirect)', { requestId, filename });
+    const targetUrl = baseUrl
+        ? `${baseUrl.replace(/\/+$/, '')}/static/videos/${filename}`
+        : `/static/videos/${filename}`;
+    resolveLogger.info('🎬 ENVIANDO vídeo de status DIRETO (redirect)', { requestId, filename, targetUrl });
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-    res.redirect(302, `/static/videos/${filename}`);
+    res.redirect(302, targetUrl);
 }
 
 const logger = new Logger('ResolveRoutes');
@@ -85,7 +96,7 @@ const episodeTitlesCache = new Map<string, Array<{ episodeNumber: number; namePt
 const seasonEpisodeCountsCache = new Map<string, Record<number, number> | null>();
 
 const pendingTorrentCache = new Map<string, { timestamp: number; status: string; torrentId?: string }>();
-const PENDING_TTL_MS = 5 * 60 * 1000;
+const PENDING_TTL_MS = 20 * 1000;
 
 const DB_TITLE_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -126,7 +137,10 @@ function createStatusStreamForTorboxResult(
             return null;
         }
 
-        const progressStatuses = ['downloading', 'stalled', 'metadl', 'queued', 'checkingresumedata', 'paused', 'checking'];
+        const progressStatuses = [
+            'downloading', 'stalled', 'metadl', 'queued', 'checkingresumedata',
+            'paused', 'checking', 'allocating', 'connecting', 'moving', 'fetching', 'processing', 'active'
+        ];
         const statusLower = tbResult.status?.toLowerCase() || '';
         if (progressStatuses.some(s => statusLower.includes(s))) {
             staticResponse = StaticResponse.DOWNLOADING;
@@ -329,12 +343,12 @@ async function processMagnetWithTorbox(
     seasonEpisodeCounts?: Record<number, number> | null
 ): Promise<{ success: boolean; streamLink?: string; status: string; message?: string; torrentId?: string }> {
     try {
-        const hashKey = infoHash.toLowerCase();
+        const pendingKey = `${hashApiKeyForCache(apiKey)}:${infoHash.toLowerCase()}`;
 
-        const pending = pendingTorrentCache.get(hashKey);
+        const pending = pendingTorrentCache.get(pendingKey);
         if (pending && Date.now() - pending.timestamp < PENDING_TTL_MS) {
             resolveLogger.info('⏳ Torrent em processamento recente (cache local)', {
-                infoHash: hashKey,
+                infoHash: infoHash.toLowerCase(),
                 status: pending.status,
                 torrentId: pending.torrentId,
             });
@@ -365,7 +379,7 @@ async function processMagnetWithTorbox(
         const ready = resultado.ready;
 
         if (!ready) {
-            pendingTorrentCache.set(hashKey, {
+            pendingTorrentCache.set(pendingKey, {
                 timestamp: Date.now(),
                 status,
                 torrentId,
@@ -409,7 +423,7 @@ async function processMagnetWithTorbox(
         const errorMessage = error instanceof Error ? error.message : 'Erro desconhecido';
 
         if (/already queued|already exists|already added/i.test(errorMessage)) {
-            pendingTorrentCache.set(infoHash.toLowerCase(), {
+            pendingTorrentCache.set(`${hashApiKeyForCache(apiKey)}:${infoHash.toLowerCase()}`, {
                 timestamp: Date.now(),
                 status: 'downloading',
             });
@@ -450,9 +464,7 @@ export const setupResolveRoutes = (app: any) => {
         const imdbId = req.query.imdbId as string | undefined;
         const magnetFromUrl = typeof req.query.magnet === 'string' ? req.query.magnet : undefined;
 
-        const protocol = req.get('x-forwarded-proto') || 'https';
-        const host = req.get('host') || 'localhost:7000';
-        const baseUrl = `${protocol}://${host}`;
+        const baseUrl = resolveRequestBaseUrl(req);
 
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
         res.setHeader('Pragma', 'no-cache');
@@ -585,7 +597,7 @@ export const setupResolveRoutes = (app: any) => {
             streamResponse = createStreamFromStaticResponse(staticResponseService, StaticResponse.FAILED_UNEXPECTED, `resolve-fallback-${Date.now()}`, season, episode);
         }
 
-        return sendStatusVideo(res, resolveLogger, req._ultraDebugId, streamResponse.url);
+        return sendStatusVideo(res, resolveLogger, req._ultraDebugId, streamResponse.url, baseUrl);
     });
 
     app.get('/resolve/:magnet', async (req: any, res: any) => {
@@ -595,9 +607,7 @@ export const setupResolveRoutes = (app: any) => {
         const type = req.query.type as string || (season !== undefined ? 'series' : 'movie');
         const imdbId = req.query.imdbId as string | undefined;
 
-        const protocol = req.get('x-forwarded-proto') || 'https';
-        const host = req.get('host') || 'localhost:7000';
-        const baseUrl = `${protocol}://${host}`;
+        const baseUrl = resolveRequestBaseUrl(req);
 
         let streamResponse: any = null;
 
@@ -644,7 +654,7 @@ export const setupResolveRoutes = (app: any) => {
             streamResponse = createStreamFromStaticResponse(staticResponseService, StaticResponse.FAILED_UNEXPECTED, `resolve-fallback-${Date.now()}`, season, episode);
         }
 
-        return sendStatusVideo(res, logger, req._ultraDebugId, streamResponse.url);
+        return sendStatusVideo(res, logger, req._ultraDebugId, streamResponse.url, baseUrl);
     });
 
     app.get('/resolve/:magnet/status', async (req: any, res: any) => {
