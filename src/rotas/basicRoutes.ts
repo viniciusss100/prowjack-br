@@ -115,11 +115,21 @@ export const setupBasicRoutes = (app: any, manifest: any) => {
     });
 
     app.post('/warmer/backfill-sources', requireInternalOrAdmin, (req: any, res: any) => {
-        const limit = Math.min(500, Math.max(1, parseInt(String(req.query.limit || '200'), 10) || 200));
-        void CatalogWarmerService.getInstance().backfillExistingTitlesWithFastSources(limit);
+        const forceAll = ['true', '1', 'yes', 'all'].includes(String(req.query.force || '').toLowerCase());
+        const defaultLimit = forceAll ? 1500 : 200;
+        const limit = Math.min(5000, Math.max(1, parseInt(String(req.query.limit || defaultLimit), 10) || defaultLimit));
+        const delayMs = Math.min(10000, Math.max(500, parseInt(String(req.query.delayMs || '1200'), 10) || 1200));
+        const warmer = CatalogWarmerService.getInstance();
+        if (warmer.getStatus().sourcesBackfill.isRunning) {
+            return res.status(409).json({ success: false, message: 'Backfill de fontes rápidas já está em execução' });
+        }
+        void warmer.backfillExistingTitlesWithFastSources(limit, delayMs, forceAll);
         return res.status(202).json({
             success: true,
-            message: `Backfill de fontes rápidas (StremThru/Bitmagnet/BeTor) disparado para até ${limit} títulos do Postgres`,
+            force: forceAll,
+            limit,
+            delayMs,
+            message: `Backfill de fontes rápidas (${forceAll ? 'todos os títulos' : 'somente ausentes'}) disparado para até ${limit} itens do Postgres`,
         });
     });
 

@@ -123,6 +123,7 @@ export class CatalogWarmerService {
     isRunning: false,
     runsCompleted: 0,
     lastRunProcessed: 0,
+    lastRunTotal: 0,
     lastRunSavedTorrents: 0,
     lastRunEnd: null as string | null,
   };
@@ -255,10 +256,13 @@ export class CatalogWarmerService {
   /**
    * Povoa títulos JÁ existentes no PostgreSQL com as fontes rápidas (StremThru, Bitmagnet, BeTor)
    * sem re-raspar scrapers HTML lentos e com 0 chamadas ao TorBox.
+   * Quando `forceAll = true`, reprocessa também títulos que já possuíam resultados antigos de
+   * StremThru/Bitmagnet (útil após ampliar grupos BR DUAL, limit=500 ou RemuxDB).
    */
   public async backfillExistingTitlesWithFastSources(
     limit = 150,
-    delayMs = 1500
+    delayMs = 1500,
+    forceAll = false
   ): Promise<{ started: boolean; processed: number; saved: number }> {
     if (this.isBackfillingSources) {
       return { started: false, processed: 0, saved: 0 };
@@ -266,6 +270,7 @@ export class CatalogWarmerService {
     this.isBackfillingSources = true;
     this.backfillStats.isRunning = true;
     this.backfillStats.lastRunProcessed = 0;
+    this.backfillStats.lastRunTotal = 0;
     this.backfillStats.lastRunSavedTorrents = 0;
 
     const start = Date.now();
@@ -273,30 +278,53 @@ export class CatalogWarmerService {
     let saved = 0;
 
     try {
-      const rows = await sequelize.query<{ imdbId: string; type: string; imdbSeason: number | null }>(
-        `SELECT DISTINCT t1."imdbId" AS "imdbId", t1.type AS "type", t1."imdbSeason" AS "imdbSeason"
-         FROM torrents t1
-         WHERE t1."imdbId" LIKE 'tt%'
-           AND NOT EXISTS (
-             SELECT 1 FROM torrents t2
-             WHERE t2."imdbId" = t1."imdbId"
-               AND COALESCE(t2."imdbSeason", 0) = COALESCE(t1."imdbSeason", 0)
-               AND (t2.provider LIKE 'StremThru%' OR t2.provider LIKE 'Bitmagnet%')
-           )
-         ORDER BY t1."imdbId" DESC
-         LIMIT :limit`,
-        {
-          replacements: { limit },
-          type: QueryTypes.SELECT,
-        }
-      );
+      const rows = forceAll
+        ? await sequelize.query<{ imdbId: string; type: string; imdbSeason: number | null; imdbEpisode: number | null }>(
+            `SELECT t1."imdbId" AS "imdbId",
+                    MAX(t1.type) AS "type",
+                    t1."imdbSeason" AS "imdbSeason",
+                    t1."imdbEpisodeStart" AS "imdbEpisode",
+                    MAX(t1."lastSeen") AS "ultimaAtividade"
+             FROM torrents t1
+             WHERE t1."imdbId" LIKE 'tt%'
+             GROUP BY t1."imdbId", t1."imdbSeason", t1."imdbEpisodeStart"
+             ORDER BY MAX(t1."lastSeen") DESC NULLS LAST
+             LIMIT :limit`,
+            {
+              replacements: { limit },
+              type: QueryTypes.SELECT,
+            }
+          )
+        : await sequelize.query<{ imdbId: string; type: string; imdbSeason: number | null; imdbEpisode: number | null }>(
+            `SELECT DISTINCT t1."imdbId" AS "imdbId",
+                    t1.type AS "type",
+                    t1."imdbSeason" AS "imdbSeason",
+                    NULL::int AS "imdbEpisode"
+             FROM torrents t1
+             WHERE t1."imdbId" LIKE 'tt%'
+               AND NOT EXISTS (
+                 SELECT 1 FROM torrents t2
+                 WHERE t2."imdbId" = t1."imdbId"
+                   AND COALESCE(t2."imdbSeason", 0) = COALESCE(t1."imdbSeason", 0)
+                   AND (t2.provider LIKE 'StremThru%' OR t2.provider LIKE 'Bitmagnet%')
+               )
+             ORDER BY t1."imdbId" DESC
+             LIMIT :limit`,
+            {
+              replacements: { limit },
+              type: QueryTypes.SELECT,
+            }
+          );
 
       if (rows.length === 0) {
-        logger.debug('Backfill de novas fontes: todos os títulos do Postgres já possuem StremThru/Bitmagnet');
+        logger.debug('Backfill de novas fontes: nenhum título pendente no Postgres');
         return { started: true, processed: 0, saved: 0 };
       }
 
-      logger.info(`🚀 Backfill de novas fontes (StremThru/Bitmagnet/BeTor) iniciado para ${rows.length} títulos existentes no Postgres`);
+      this.backfillStats.lastRunTotal = rows.length;
+      logger.info(
+        `🚀 Backfill de fontes rápidas (${forceAll ? 'force=ALL' : 'somente ausentes'}) iniciado para ${rows.length} itens do Postgres`
+      );
       const catalog = StreamHandler.getInstance().catalog;
 
       for (const row of rows) {
@@ -305,12 +333,15 @@ export class CatalogWarmerService {
         const season = type === 'series' && typeof row.imdbSeason === 'number' && row.imdbSeason > 0
           ? row.imdbSeason
           : undefined;
+        const episode = season !== undefined
+          ? (typeof row.imdbEpisode === 'number' && row.imdbEpisode > 0 ? row.imdbEpisode : 1)
+          : undefined;
         try {
           const res = await catalog.warmCatalogItem(
             row.imdbId,
             type,
             season,
-            season !== undefined ? 1 : undefined,
+            episode,
             true // onlyFastSources: StremThru + Bitmagnet + BeTor
           );
           processed++;
@@ -326,7 +357,8 @@ export class CatalogWarmerService {
       }
 
       this.backfillStats.runsCompleted++;
-      logger.info('🏁 Backfill de novas fontes no Postgres concluído', {
+      logger.info('🏁 Backfill de fontes rápidas no Postgres concluído', {
+        forceAll,
         titulosProcessados: processed,
         torrentsNovosSalvos: saved,
         duracaoSeg: Math.round((Date.now() - start) / 1000),
